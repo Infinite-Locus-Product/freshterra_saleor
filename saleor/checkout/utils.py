@@ -1,5 +1,6 @@
 """Checkout-related utility functions."""
 
+import logging
 from collections.abc import Iterable
 from decimal import Decimal
 from typing import TYPE_CHECKING, Optional, Union, cast
@@ -45,6 +46,7 @@ from ..discount.utils.checkout import (
 from ..discount.utils.promotion import delete_gift_line
 from ..discount.utils.shared import discount_info_for_logs
 from ..discount.utils.voucher import (
+    attach_voucher_to_line_info,
     get_discounted_lines,
     get_products_voucher_discount,
     get_voucher_code_instance,
@@ -80,6 +82,8 @@ if TYPE_CHECKING:
     from ..order.models import Order, OrderLine
     from .fetch import CheckoutInfo, CheckoutLineInfo
 
+
+logger = logging.getLogger(__name__)
 
 PRIVATE_META_APP_SHIPPING_ID = "external_app_shipping_id"
 
@@ -734,7 +738,6 @@ def check_voucher_for_checkout(
     checkout_info: "CheckoutInfo",
     lines: list["CheckoutLineInfo"],
 ):
-    checkout = checkout_info.checkout
     address = checkout_info.shipping_address or checkout_info.billing_address
     try:
         discount = get_voucher_discount_for_checkout(
@@ -746,9 +749,29 @@ def check_voucher_for_checkout(
         )
         return discount
     except NotApplicable:
-        remove_voucher_from_checkout(checkout)
-        checkout_info.voucher = None
+        if remove_voucher_from_checkout_info(checkout_info):
+            checkout_info.voucher = None
         return None
+
+
+def _attach_adopted_voucher_to_lines(
+    checkout_info: "CheckoutInfo", lines: list["CheckoutLineInfo"]
+) -> None:
+    """Point the lines' voucher data at the voucher checkout_info adopted.
+
+    fetch_checkout_lines attached the voucher this request loaded (a specific-product
+    or once-per-order voucher marks the lines it discounts). Checking the adopted
+    voucher on those lines would subtract the old voucher's line discount (FRES-2888).
+    """
+    for line_info in lines:
+        line_info.voucher = None
+        line_info.voucher_code = None
+    voucher = checkout_info.voucher
+    if voucher and (
+        voucher.type == VoucherType.SPECIFIC_PRODUCT or voucher.apply_once_per_order
+    ):
+        voucher_info = fetch_voucher_info(voucher, checkout_info.checkout.voucher_code)
+        attach_voucher_to_line_info(voucher_info, lines)
 
 
 def recalculate_checkout_discount(
@@ -762,45 +785,56 @@ def recalculate_checkout_discount(
     applicable.
     """
     checkout = checkout_info.checkout
-    if voucher := checkout_info.voucher:
+    if not checkout_info.voucher:
+        # Clears a dangling code; if another request attached a voucher after this
+        # one loaded the checkout, checkout_info adopts it and it is priced below.
+        remove_voucher_from_checkout_info(checkout_info)
+    voucher, discount = checkout_info.voucher, None
+    # At most two passes: when clearing an inapplicable voucher is skipped because
+    # another request stored a different one, checkout_info adopts that voucher and
+    # it is checked against this request's lines as well (FRES-2888).
+    for _ in range(2):
+        if not voucher:
+            break
         discount = check_voucher_for_checkout(
             voucher,
             manager,
             checkout_info,
             lines,
         )
-        if discount:
-            subtotal = base_calculations.base_checkout_subtotal(
-                lines,
-                checkout_info.channel,
-                checkout_info.checkout.currency,
-            )
-            checkout.discount = (
-                min(discount, subtotal)
-                if voucher.type != VoucherType.SHIPPING
-                else discount
-            )
-            checkout.discount_name = voucher.name
+        if discount or checkout_info.voucher is voucher:
+            break
+        voucher = checkout_info.voucher
+        if voucher:
+            _attach_adopted_voucher_to_lines(checkout_info, lines)
+    if voucher and discount:
+        subtotal = base_calculations.base_checkout_subtotal(
+            lines,
+            checkout_info.channel,
+            checkout_info.checkout.currency,
+        )
+        checkout.discount = (
+            min(discount, subtotal)
+            if voucher.type != VoucherType.SHIPPING
+            else discount
+        )
+        checkout.discount_name = voucher.name
 
-            language_code = checkout.language_code
-            translated_discount_name = get_translation(voucher, language_code).name
-            checkout.translated_discount_name = (
-                translated_discount_name
-                if translated_discount_name != voucher.name
-                else ""
-            )
+        language_code = checkout.language_code
+        translated_discount_name = get_translation(voucher, language_code).name
+        checkout.translated_discount_name = (
+            translated_discount_name if translated_discount_name != voucher.name else ""
+        )
 
-            checkout.save(
-                update_fields=[
-                    "translated_discount_name",
-                    "discount_amount",
-                    "discount_name",
-                    "currency",
-                    "last_change",
-                ]
-            )
-    else:
-        remove_voucher_from_checkout(checkout)
+        checkout.save(
+            update_fields=[
+                "translated_discount_name",
+                "discount_amount",
+                "discount_name",
+                "currency",
+                "last_change",
+            ]
+        )
 
     create_checkout_discount_objects_for_order_promotions(
         checkout_info, lines, save=True
@@ -940,13 +974,13 @@ def remove_voucher_code_from_checkout_or_error(
     """Remove voucher data from checkout by code or raise an error."""
 
     if checkout_info.voucher and voucher_code in checkout_info.voucher.promo_codes:
-        remove_voucher_from_checkout(checkout_info.checkout)
-        checkout_info.voucher = None
+        if remove_voucher_from_checkout_info(checkout_info):
+            checkout_info.voucher = None
     elif (
         not checkout_info.voucher
         and checkout_info.checkout.voucher_code == voucher_code
     ):
-        remove_voucher_from_checkout(checkout_info.checkout)
+        remove_voucher_from_checkout_info(checkout_info)
     else:
         raise ValidationError(
             "Cannot remove a voucher not attached to this checkout.",
@@ -954,22 +988,81 @@ def remove_voucher_code_from_checkout_or_error(
         )
 
 
-def remove_voucher_from_checkout(checkout: Checkout):
-    """Remove voucher data from checkout."""
+VOUCHER_CLEAR_SKIPPED_LOG_MESSAGE = (
+    "Checkout voucher kept: it was changed by another request after this one loaded "
+    "the checkout."
+)
+
+_STORED_VOUCHER_FIELDS = (
+    "voucher_code",
+    "discount_amount",
+    "discount_name",
+    "translated_discount_name",
+)
+
+
+def remove_voucher_from_checkout(checkout: Checkout) -> bool:
+    """Remove voucher data from checkout; return whether it was removed.
+
+    The row is cleared only while it still holds the voucher code this instance
+    was loaded with. When another request attached or swapped a voucher after this
+    one loaded the checkout, nothing is cleared: the instance takes the stored
+    voucher fields instead and False is returned (FreshTerra FRES-2888: an address
+    or lines update wiped a coupon applied mid-request). Callers holding a
+    CheckoutInfo use remove_voucher_from_checkout_info so it agrees.
+    """
+    loaded_voucher_code = checkout.voucher_code
+    last_change = timezone.now()
+    cleared = Checkout.objects.filter(
+        pk=checkout.pk, voucher_code=loaded_voucher_code
+    ).update(
+        voucher_code=None,
+        discount_name=None,
+        translated_discount_name=None,
+        discount_amount=Decimal("0"),
+        currency=checkout.currency,
+        last_change=last_change,
+    )
+    if not cleared:
+        stored = (
+            Checkout.objects.filter(pk=checkout.pk)
+            .values(*_STORED_VOUCHER_FIELDS)
+            .first()
+        )
+        if stored is not None:
+            if stored["voucher_code"] is not None:
+                logger.info(
+                    VOUCHER_CLEAR_SKIPPED_LOG_MESSAGE,
+                    extra={
+                        "checkout_token": str(checkout.pk),
+                        "loaded_voucher_code": loaded_voucher_code,
+                        "stored_voucher_code": stored["voucher_code"],
+                    },
+                )
+            for field, value in stored.items():
+                setattr(checkout, field, value)
+            return False
     checkout.voucher_code = None
     checkout.discount_name = None
     checkout.translated_discount_name = None
     checkout.discount_amount = Decimal("0")
-    checkout.save(
-        update_fields=[
-            "voucher_code",
-            "discount_name",
-            "translated_discount_name",
-            "discount_amount",
-            "currency",
-            "last_change",
-        ]
+    checkout.last_change = last_change
+    return True
+
+
+def remove_voucher_from_checkout_info(checkout_info: "CheckoutInfo") -> bool:
+    """Remove the voucher via remove_voucher_from_checkout, keeping checkout_info in step.
+
+    When another request stored a different voucher meanwhile, checkout_info adopts
+    it, so later steps of this request price that voucher instead of acting on the
+    stale "no voucher" view (e.g. applying an order promotion over it).
+    """
+    if remove_voucher_from_checkout(checkout_info.checkout):
+        return True
+    checkout_info.voucher, checkout_info.voucher_code = get_voucher_for_checkout_info(
+        checkout_info
     )
+    return False
 
 
 def get_valid_internal_shipping_methods_for_checkout_info(

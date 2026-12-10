@@ -34,3 +34,7 @@ Pipfile
 
 # Exported results file
 django-queries-results.html
+
+# Delivery Rule 6 test gate: machine-specific overrides
+.test-gate.local.conf
+CLAUDE.md

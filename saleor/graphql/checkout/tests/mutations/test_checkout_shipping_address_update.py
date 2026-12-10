@@ -1,4 +1,5 @@
 import datetime
+from decimal import Decimal
 from unittest import mock
 from unittest.mock import ANY, patch
 
@@ -13,6 +14,7 @@ from .....checkout.models import Checkout
 from .....checkout.utils import (
     add_variant_to_checkout,
     add_voucher_to_checkout,
+    change_shipping_address_in_checkout,
     invalidate_checkout,
 )
 from .....core.models import EventDelivery
@@ -137,6 +139,68 @@ def test_checkout_shipping_address_with_metadata_update(
     assert checkout.last_change != previous_last_change
     assert mocked_invalidate_checkout.call_count == 1
     assert checkout.save_shipping_address is True
+
+
+MUTATION_CHECKOUT_SHIPPING_ADDRESS_UPDATE_WITH_VOUCHER = """
+    mutation checkoutShippingAddressUpdate($id: ID, $shippingAddress: AddressInput!) {
+        checkoutShippingAddressUpdate(id: $id, shippingAddress: $shippingAddress) {
+            checkout {
+                voucherCode
+                discount {
+                    amount
+                }
+            }
+            errors {
+                field
+                message
+                code
+            }
+        }
+    }
+"""
+
+
+def test_checkout_shipping_address_update_keeps_voucher_attached_concurrently(
+    user_api_client, checkout_with_item, graphql_address_data, voucher
+):
+    # given - another request attaches a voucher while this mutation runs, i.e.
+    # after the mutation loaded the checkout without one (FRES-2888)
+    checkout = checkout_with_item
+    assert checkout.voucher_code is None
+
+    def change_address_then_attach_voucher(*args, **kwargs):
+        updated_fields = change_shipping_address_in_checkout(*args, **kwargs)
+        # the stored amount is deliberately not what pricing gives (20)
+        Checkout.objects.filter(pk=checkout.pk).update(
+            voucher_code=voucher.code, discount_amount=Decimal(7)
+        )
+        return updated_fields
+
+    variables = {
+        "id": to_global_id_or_none(checkout),
+        "shippingAddress": graphql_address_data,
+    }
+
+    # when
+    with patch(
+        "saleor.graphql.checkout.mutations.checkout_shipping_address_update."
+        "change_shipping_address_in_checkout",
+        side_effect=change_address_then_attach_voucher,
+    ):
+        response = user_api_client.post_graphql(
+            MUTATION_CHECKOUT_SHIPPING_ADDRESS_UPDATE_WITH_VOUCHER, variables
+        )
+
+    # then - the address is saved, the voucher survives and the response shows it
+    content = get_graphql_content(response)
+    data = content["data"]["checkoutShippingAddressUpdate"]
+    assert not data["errors"]
+    assert data["checkout"]["voucherCode"] == voucher.code
+    assert data["checkout"]["discount"]["amount"] == 20
+    checkout.refresh_from_db()
+    assert_address_data(checkout.shipping_address, graphql_address_data)
+    assert checkout.voucher_code == voucher.code
+    assert checkout.discount_amount == Decimal(20)
 
 
 @pytest.mark.parametrize(
