@@ -20,6 +20,7 @@ from ...discount import (
 )
 from ...discount.interface import VariantPromotionRuleInfo
 from ...discount.models import (
+    CheckoutDiscount,
     CheckoutLineDiscount,
     NotApplicable,
     Voucher,
@@ -1557,6 +1558,8 @@ def test_remove_voucher_from_checkout(checkout_with_voucher, voucher_translation
 def test_remove_voucher_from_checkout_clears_voucher_in_db(checkout_with_voucher):
     # given
     checkout = checkout_with_voucher
+    checkout.discount_name = "Voucher"
+    checkout.save(update_fields=["discount_name"])
 
     # when
     remove_voucher_from_checkout(checkout)
@@ -1607,7 +1610,40 @@ def test_recalculate_checkout_discount_keeps_voucher_attached_after_load(
     checkout.refresh_from_db()
     assert checkout.voucher_code == voucher.code
     assert checkout.discount_amount == Decimal(20)
-    assert checkout.discount_name == "Concurrent"
+
+
+def test_recalculate_checkout_discount_concurrent_voucher_wins_over_order_promotion(
+    checkout_with_item, voucher, order_promotion_with_rule
+):
+    # given - an order promotion applies (base subtotal 200 >= 100), and this request
+    # loaded the checkout before another request attached a voucher (FRES-2888)
+    checkout = checkout_with_item
+    line = checkout.lines.first()
+    line.quantity = 20
+    line.save(update_fields=["quantity"])
+    manager = get_plugins_manager(allow_replica=False)
+    lines, _ = fetch_checkout_lines(checkout)
+    checkout_info = fetch_checkout_info(checkout, lines, manager)
+    assert checkout_info.voucher is None
+    Checkout.objects.filter(pk=checkout.pk).update(
+        voucher_code=voucher.code,
+        discount_amount=Decimal(20),
+        discount_name="Concurrent",
+    )
+
+    # when
+    recalculate_checkout_discount(manager, checkout_info, lines)
+
+    # then - the voucher is kept and priced, and no order promotion is applied on top,
+    # exactly as if the two requests had run one after the other
+    assert checkout_info.voucher == voucher
+    assert checkout.voucher_code == voucher.code
+    stored = Checkout.objects.get(pk=checkout.pk)
+    assert stored.voucher_code == voucher.code
+    assert stored.discount_amount == Decimal(20)
+    assert not CheckoutDiscount.objects.filter(
+        checkout=checkout, type=DiscountType.ORDER_PROMOTION
+    ).exists()
 
 
 def test_checkout_discount_amount_should_be_decimal():

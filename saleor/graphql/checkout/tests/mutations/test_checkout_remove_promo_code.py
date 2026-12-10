@@ -12,6 +12,7 @@ from .....checkout import base_calculations
 from .....checkout.actions import call_checkout_info_event
 from .....checkout.error_codes import CheckoutErrorCode
 from .....checkout.fetch import fetch_checkout_info, fetch_checkout_lines
+from .....checkout.models import Checkout
 from .....core.models import EventDelivery
 from .....discount import RewardValueType
 from .....discount.models import Voucher, VoucherChannelListing, VoucherCode
@@ -172,6 +173,73 @@ def test_checkout_remove_voucher_code_from_voucher_with_multiple_codes(
     checkout_updated_webhook_mock.assert_called_once_with(
         checkout_with_voucher, webhooks=set()
     )
+
+
+def test_checkout_remove_promo_code_keeps_code_swapped_in_concurrently(
+    api_client, checkout_with_voucher, voucher_with_many_codes
+):
+    # given - right after this mutation loads the checkout, another request swaps its
+    # code for a different code of the same voucher (FRES-2888)
+    checkout = checkout_with_voucher
+    loaded_code = checkout.voucher_code
+
+    def load_then_swap_code(*args, **kwargs):
+        checkout_info = fetch_checkout_info(*args, **kwargs)
+        Checkout.objects.filter(pk=checkout.pk).update(voucher_code="Multi1")
+        return checkout_info
+
+    variables = {"id": to_global_id_or_none(checkout), "promoCode": loaded_code}
+
+    # when
+    with patch(
+        "saleor.graphql.checkout.mutations.checkout_remove_promo_code."
+        "fetch_checkout_info",
+        side_effect=load_then_swap_code,
+    ):
+        data = _mutate_checkout_remove_promo_code(api_client, variables)
+
+    # then - only the code this request saw could be removed; the swapped-in one
+    # stays, and the response shows it
+    assert not data["errors"]
+    assert data["checkout"]["voucherCode"] == "Multi1"
+    checkout.refresh_from_db()
+    assert checkout.voucher_code == "Multi1"
+
+
+def test_checkout_remove_promo_code_id_keeps_voucher_swapped_in_concurrently(
+    api_client, checkout_with_voucher, voucher, voucher_percentage
+):
+    # given - right after this mutation loads the checkout, another request swaps the
+    # fixed voucher (20) for a 10% one (FRES-2888); the cart is 3 x 10 = 30
+    checkout = checkout_with_voucher
+
+    def load_then_swap_voucher(*args, **kwargs):
+        checkout_info = fetch_checkout_info(*args, **kwargs)
+        Checkout.objects.filter(pk=checkout.pk).update(
+            voucher_code="saleor", discount_amount=Decimal(3)
+        )
+        return checkout_info
+
+    variables = {
+        "id": to_global_id_or_none(checkout),
+        "promoCodeId": graphene.Node.to_global_id("Voucher", voucher.id),
+    }
+
+    # when
+    with patch(
+        "saleor.graphql.checkout.mutations.checkout_remove_promo_code."
+        "fetch_checkout_info",
+        side_effect=load_then_swap_voucher,
+    ):
+        data = _mutate_checkout_remove_promo_code(api_client, variables)
+
+    # then - the swapped-in voucher stays, priced on its own terms (10% of 30),
+    # not on the removed voucher's 20
+    assert not data["errors"]
+    assert data["checkout"]["voucherCode"] == "saleor"
+    checkout.refresh_from_db()
+    assert checkout.voucher_code == "saleor"
+    assert checkout.discount_amount == Decimal(3)
 
 
 @patch("saleor.plugins.manager.PluginsManager.checkout_updated")
