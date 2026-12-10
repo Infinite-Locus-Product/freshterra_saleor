@@ -1731,6 +1731,37 @@ def test_recalculate_checkout_discount_prices_adopted_voucher_on_its_own_line_da
     assert stored.discount_amount == Decimal(3)
 
 
+def test_recalculate_checkout_discount_checks_adopted_once_per_order_voucher_on_its_lines(
+    checkout_with_voucher, voucher, voucher_percentage, channel_USD
+):
+    # given - the loaded once-per-order voucher no longer applies (min spend 100), and
+    # another request swapped in a 10% once-per-order voucher with min spend 30; with
+    # its own line discount on the cheapest unit the 30 cart counts as 29
+    checkout = checkout_with_voucher
+    voucher.apply_once_per_order = True
+    voucher.save(update_fields=["apply_once_per_order"])
+    voucher.channel_listings.filter(channel=channel_USD).update(min_spent_amount=100)
+    voucher_percentage.apply_once_per_order = True
+    voucher_percentage.save(update_fields=["apply_once_per_order"])
+    voucher_percentage.channel_listings.filter(channel=channel_USD).update(
+        min_spent_amount=30
+    )
+    manager = get_plugins_manager(allow_replica=False)
+    lines, _ = fetch_checkout_lines(checkout)
+    checkout_info = fetch_checkout_info(checkout, lines, manager)
+    Checkout.objects.filter(pk=checkout.pk).update(
+        voucher_code="saleor", discount_amount=Decimal(7)
+    )
+
+    # when
+    recalculate_checkout_discount(manager, checkout_info, lines)
+
+    # then - judged with its own line data, as a fresh load would, it does not apply
+    stored = Checkout.objects.get(pk=checkout.pk)
+    assert stored.voucher_code is None
+    assert stored.discount_amount == Decimal(0)
+
+
 def test_recalculate_checkout_discount_rechecks_other_code_of_same_voucher(
     checkout_with_voucher, voucher_with_many_codes, channel_USD
 ):
