@@ -1701,6 +1701,79 @@ def test_recalculate_checkout_discount_removes_adopted_voucher_that_does_not_app
     assert checkout_info.voucher is None
 
 
+def test_recalculate_checkout_discount_prices_adopted_voucher_on_its_own_line_data(
+    checkout_with_voucher, voucher, voucher_percentage, channel_USD
+):
+    # given - the loaded voucher is once-per-order (its line discount sits on the
+    # lines) and no longer applies (min spend 100 on a 30 cart); another request
+    # swapped in a 10% voucher with min spend 25 that applies to the full cart
+    checkout = checkout_with_voucher
+    voucher.apply_once_per_order = True
+    voucher.save(update_fields=["apply_once_per_order"])
+    voucher.channel_listings.filter(channel=channel_USD).update(min_spent_amount=100)
+    voucher_percentage.channel_listings.filter(channel=channel_USD).update(
+        min_spent_amount=25
+    )
+    manager = get_plugins_manager(allow_replica=False)
+    lines, _ = fetch_checkout_lines(checkout)
+    checkout_info = fetch_checkout_info(checkout, lines, manager)
+    Checkout.objects.filter(pk=checkout.pk).update(
+        voucher_code="saleor", discount_amount=Decimal(7), discount_name="Concurrent"
+    )
+
+    # when
+    recalculate_checkout_discount(manager, checkout_info, lines)
+
+    # then - the swapped-in voucher is judged on the full cart, not on the cart
+    # reduced by the old voucher's line discount, so it is kept and priced
+    stored = Checkout.objects.get(pk=checkout.pk)
+    assert stored.voucher_code == "saleor"
+    assert stored.discount_amount == Decimal(3)
+
+
+def test_recalculate_checkout_discount_rechecks_other_code_of_same_voucher(
+    checkout_with_voucher, voucher_with_many_codes, channel_USD
+):
+    # given - the loaded code no longer applies (min spend 100 on a 30 cart), and
+    # another request swapped in a different code of the same voucher
+    checkout = checkout_with_voucher
+    voucher_with_many_codes.channel_listings.filter(channel=channel_USD).update(
+        min_spent_amount=100
+    )
+    manager = get_plugins_manager(allow_replica=False)
+    lines, _ = fetch_checkout_lines(checkout)
+    checkout_info = fetch_checkout_info(checkout, lines, manager)
+    Checkout.objects.filter(pk=checkout.pk).update(
+        voucher_code="Multi1", discount_amount=Decimal(7)
+    )
+
+    # when
+    recalculate_checkout_discount(manager, checkout_info, lines)
+
+    # then - the swapped-in code is checked as well and removed, as it does not apply
+    stored = Checkout.objects.get(pk=checkout.pk)
+    assert stored.voucher_code is None
+    assert stored.discount_amount == Decimal(0)
+
+
+def test_remove_voucher_from_checkout_does_not_log_when_already_removed(
+    checkout_with_voucher, caplog
+):
+    # given - another request already removed the voucher this request loaded
+    checkout = checkout_with_voucher
+    Checkout.objects.filter(pk=checkout.pk).update(voucher_code=None)
+    caplog.set_level(logging.INFO, logger="saleor.checkout.utils")
+
+    # when
+    remove_voucher_from_checkout(checkout)
+
+    # then - nothing was kept, so nothing is reported as kept
+    assert not [
+        r for r in caplog.records if r.message == VOUCHER_CLEAR_SKIPPED_LOG_MESSAGE
+    ]
+    assert checkout.voucher_code is None
+
+
 def test_remove_voucher_from_checkout_logs_skipped_clear(
     checkout_with_voucher, voucher_with_many_codes, caplog
 ):

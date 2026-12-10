@@ -46,6 +46,7 @@ from ..discount.utils.checkout import (
 from ..discount.utils.promotion import delete_gift_line
 from ..discount.utils.shared import discount_info_for_logs
 from ..discount.utils.voucher import (
+    attach_voucher_to_line_info,
     get_discounted_lines,
     get_products_voucher_discount,
     get_voucher_code_instance,
@@ -753,6 +754,26 @@ def check_voucher_for_checkout(
         return None
 
 
+def _attach_adopted_voucher_to_lines(
+    checkout_info: "CheckoutInfo", lines: list["CheckoutLineInfo"]
+) -> None:
+    """Point the lines' voucher data at the voucher checkout_info adopted.
+
+    fetch_checkout_lines attached the voucher this request loaded (a specific-product
+    or once-per-order voucher marks the lines it discounts). Checking the adopted
+    voucher on those lines would subtract the old voucher's line discount (FRES-2888).
+    """
+    for line_info in lines:
+        line_info.voucher = None
+        line_info.voucher_code = None
+    voucher = checkout_info.voucher
+    if voucher and (
+        voucher.type == VoucherType.SPECIFIC_PRODUCT or voucher.apply_once_per_order
+    ):
+        voucher_info = fetch_voucher_info(voucher, checkout_info.checkout.voucher_code)
+        attach_voucher_to_line_info(voucher_info, lines)
+
+
 def recalculate_checkout_discount(
     manager: PluginsManager,
     checkout_info: "CheckoutInfo",
@@ -784,6 +805,8 @@ def recalculate_checkout_discount(
         if discount or checkout_info.voucher is voucher:
             break
         voucher = checkout_info.voucher
+        if voucher:
+            _attach_adopted_voucher_to_lines(checkout_info, lines)
     if voucher and discount:
         subtotal = base_calculations.base_checkout_subtotal(
             lines,
@@ -1007,14 +1030,15 @@ def remove_voucher_from_checkout(checkout: Checkout) -> bool:
             .first()
         )
         if stored is not None:
-            logger.info(
-                VOUCHER_CLEAR_SKIPPED_LOG_MESSAGE,
-                extra={
-                    "checkout_token": str(checkout.pk),
-                    "loaded_voucher_code": loaded_voucher_code,
-                    "stored_voucher_code": stored["voucher_code"],
-                },
-            )
+            if stored["voucher_code"] is not None:
+                logger.info(
+                    VOUCHER_CLEAR_SKIPPED_LOG_MESSAGE,
+                    extra={
+                        "checkout_token": str(checkout.pk),
+                        "loaded_voucher_code": loaded_voucher_code,
+                        "stored_voucher_code": stored["voucher_code"],
+                    },
+                )
             for field, value in stored.items():
                 setattr(checkout, field, value)
             return False
