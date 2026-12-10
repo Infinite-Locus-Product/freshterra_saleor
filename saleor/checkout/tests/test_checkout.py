@@ -1,4 +1,5 @@
 import datetime
+import logging
 from decimal import Decimal
 from unittest.mock import Mock, patch
 
@@ -44,6 +45,7 @@ from ..fetch import (
 from ..models import Checkout, CheckoutLine, CheckoutMetadata
 from ..utils import (
     PRIVATE_META_APP_SHIPPING_ID,
+    VOUCHER_CLEAR_SKIPPED_LOG_MESSAGE,
     add_voucher_to_checkout,
     calculate_checkout_quantity,
     cancel_active_payments,
@@ -1596,17 +1598,18 @@ def test_recalculate_checkout_discount_keeps_voucher_attached_after_load(
     lines, _ = fetch_checkout_lines(checkout)
     checkout_info = fetch_checkout_info(checkout, lines, manager)
     assert checkout_info.voucher is None
-    # another request attaches a voucher before this one recalculates (FRES-2888)
+    # another request attaches a voucher before this one recalculates (FRES-2888);
+    # the stored amount is deliberately not what pricing gives, to prove re-pricing
     Checkout.objects.filter(pk=checkout.pk).update(
         voucher_code=voucher.code,
-        discount_amount=Decimal(20),
+        discount_amount=Decimal(7),
         discount_name="Concurrent",
     )
 
     # when
     recalculate_checkout_discount(manager, checkout_info, lines)
 
-    # then - the stale request must not erase a voucher it never saw
+    # then - the stale request keeps the voucher it never saw and prices it
     checkout.refresh_from_db()
     assert checkout.voucher_code == voucher.code
     assert checkout.discount_amount == Decimal(20)
@@ -1627,7 +1630,7 @@ def test_recalculate_checkout_discount_concurrent_voucher_wins_over_order_promot
     assert checkout_info.voucher is None
     Checkout.objects.filter(pk=checkout.pk).update(
         voucher_code=voucher.code,
-        discount_amount=Decimal(20),
+        discount_amount=Decimal(7),
         discount_name="Concurrent",
     )
 
@@ -1644,6 +1647,79 @@ def test_recalculate_checkout_discount_concurrent_voucher_wins_over_order_promot
     assert not CheckoutDiscount.objects.filter(
         checkout=checkout, type=DiscountType.ORDER_PROMOTION
     ).exists()
+
+
+def test_recalculate_checkout_discount_prices_voucher_adopted_after_inapplicable_one(
+    checkout_with_voucher, voucher, voucher_percentage, channel_USD
+):
+    # given - the loaded voucher no longer applies (min spend 100 on a 30 cart), and
+    # another request swapped in a 10% voucher that does (FRES-2888)
+    checkout = checkout_with_voucher
+    voucher.channel_listings.filter(channel=channel_USD).update(min_spent_amount=100)
+    manager = get_plugins_manager(allow_replica=False)
+    lines, _ = fetch_checkout_lines(checkout)
+    checkout_info = fetch_checkout_info(checkout, lines, manager)
+    assert checkout_info.voucher == voucher
+    Checkout.objects.filter(pk=checkout.pk).update(
+        voucher_code="saleor", discount_amount=Decimal(7), discount_name="Concurrent"
+    )
+
+    # when
+    recalculate_checkout_discount(manager, checkout_info, lines)
+
+    # then - the swapped-in voucher is kept and priced on this request's lines
+    stored = Checkout.objects.get(pk=checkout.pk)
+    assert stored.voucher_code == "saleor"
+    assert stored.discount_amount == Decimal(3)
+    assert checkout_info.voucher == voucher_percentage
+
+
+def test_recalculate_checkout_discount_removes_adopted_voucher_that_does_not_apply(
+    checkout_with_voucher, voucher, voucher_percentage, channel_USD
+):
+    # given - neither the loaded voucher (min spend 100) nor the one another request
+    # swapped in (min spend 50) applies to this 30 cart (FRES-2888)
+    checkout = checkout_with_voucher
+    voucher.channel_listings.filter(channel=channel_USD).update(min_spent_amount=100)
+    voucher_percentage.channel_listings.filter(channel=channel_USD).update(
+        min_spent_amount=50
+    )
+    manager = get_plugins_manager(allow_replica=False)
+    lines, _ = fetch_checkout_lines(checkout)
+    checkout_info = fetch_checkout_info(checkout, lines, manager)
+    Checkout.objects.filter(pk=checkout.pk).update(
+        voucher_code="saleor", discount_amount=Decimal(7), discount_name="Concurrent"
+    )
+
+    # when
+    recalculate_checkout_discount(manager, checkout_info, lines)
+
+    # then - the swapped-in voucher is removed too, as if the requests ran in turn
+    stored = Checkout.objects.get(pk=checkout.pk)
+    assert stored.voucher_code is None
+    assert stored.discount_amount == Decimal(0)
+    assert checkout_info.voucher is None
+
+
+def test_remove_voucher_from_checkout_logs_skipped_clear(
+    checkout_with_voucher, voucher_with_many_codes, caplog
+):
+    # given - another request swapped the code after this one loaded the checkout
+    checkout = checkout_with_voucher
+    loaded_code = checkout.voucher_code
+    Checkout.objects.filter(pk=checkout.pk).update(voucher_code="Multi1")
+    caplog.set_level(logging.INFO, logger="saleor.checkout.utils")
+
+    # when
+    remove_voucher_from_checkout(checkout)
+
+    # then - prod can see the race being caught
+    [record] = [
+        r for r in caplog.records if r.message == VOUCHER_CLEAR_SKIPPED_LOG_MESSAGE
+    ]
+    assert record.loaded_voucher_code == loaded_code
+    assert record.stored_voucher_code == "Multi1"
+    assert record.checkout_token == str(checkout.pk)
 
 
 def test_checkout_discount_amount_should_be_decimal():

@@ -215,8 +215,9 @@ def test_checkout_remove_promo_code_id_keeps_voucher_swapped_in_concurrently(
 
     def load_then_swap_voucher(*args, **kwargs):
         checkout_info = fetch_checkout_info(*args, **kwargs)
+        # the stored amount is deliberately not what pricing gives (3)
         Checkout.objects.filter(pk=checkout.pk).update(
-            voucher_code="saleor", discount_amount=Decimal(3)
+            voucher_code="saleor", discount_amount=Decimal(9)
         )
         return checkout_info
 

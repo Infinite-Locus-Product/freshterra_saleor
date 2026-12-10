@@ -170,8 +170,9 @@ def test_checkout_shipping_address_update_keeps_voucher_attached_concurrently(
 
     def change_address_then_attach_voucher(*args, **kwargs):
         updated_fields = change_shipping_address_in_checkout(*args, **kwargs)
+        # the stored amount is deliberately not what pricing gives (20)
         Checkout.objects.filter(pk=checkout.pk).update(
-            voucher_code=voucher.code, discount_amount=Decimal(20)
+            voucher_code=voucher.code, discount_amount=Decimal(7)
         )
         return updated_fields
 
@@ -199,6 +200,7 @@ def test_checkout_shipping_address_update_keeps_voucher_attached_concurrently(
     checkout.refresh_from_db()
     assert_address_data(checkout.shipping_address, graphql_address_data)
     assert checkout.voucher_code == voucher.code
+    assert checkout.discount_amount == Decimal(20)
 
 
 @pytest.mark.parametrize(
