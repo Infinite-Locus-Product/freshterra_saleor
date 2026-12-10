@@ -955,20 +955,26 @@ def remove_voucher_code_from_checkout_or_error(
 
 
 def remove_voucher_from_checkout(checkout: Checkout):
-    """Remove voucher data from checkout."""
+    """Remove voucher data from checkout.
+
+    The row is cleared only while it still holds the voucher code this instance
+    was loaded with. A request that loaded the checkout before another request
+    attached or swapped a voucher must not erase that voucher (FreshTerra
+    FRES-2888: an address or lines update wiped a coupon applied mid-request).
+    """
+    loaded_voucher_code = checkout.voucher_code
     checkout.voucher_code = None
     checkout.discount_name = None
     checkout.translated_discount_name = None
     checkout.discount_amount = Decimal("0")
-    checkout.save(
-        update_fields=[
-            "voucher_code",
-            "discount_name",
-            "translated_discount_name",
-            "discount_amount",
-            "currency",
-            "last_change",
-        ]
+    checkout.last_change = timezone.now()
+    Checkout.objects.filter(pk=checkout.pk, voucher_code=loaded_voucher_code).update(
+        voucher_code=None,
+        discount_name=None,
+        translated_discount_name=None,
+        discount_amount=checkout.discount_amount,
+        currency=checkout.currency,
+        last_change=checkout.last_change,
     )
 
 

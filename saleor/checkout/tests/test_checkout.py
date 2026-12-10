@@ -1554,6 +1554,62 @@ def test_remove_voucher_from_checkout(checkout_with_voucher, voucher_translation
     assert checkout.discount == zero_money(checkout.channel.currency_code)
 
 
+def test_remove_voucher_from_checkout_clears_voucher_in_db(checkout_with_voucher):
+    # given
+    checkout = checkout_with_voucher
+
+    # when
+    remove_voucher_from_checkout(checkout)
+
+    # then
+    checkout.refresh_from_db()
+    assert checkout.voucher_code is None
+    assert not checkout.discount_name
+    assert checkout.discount_amount == Decimal(0)
+
+
+def test_remove_voucher_from_checkout_keeps_voucher_swapped_after_load(
+    checkout_with_voucher, voucher_with_many_codes
+):
+    # given - this request loaded the checkout carrying the first code, then
+    # another request swapped it for a different code (FRES-2888)
+    checkout = checkout_with_voucher
+    Checkout.objects.filter(pk=checkout.pk).update(voucher_code="Multi1")
+
+    # when
+    remove_voucher_from_checkout(checkout)
+
+    # then - only the code this request saw may be cleared
+    checkout.refresh_from_db()
+    assert checkout.voucher_code == "Multi1"
+
+
+def test_recalculate_checkout_discount_keeps_voucher_attached_after_load(
+    checkout_with_item, voucher
+):
+    # given - this request loaded the checkout before any voucher was attached
+    checkout = checkout_with_item
+    manager = get_plugins_manager(allow_replica=False)
+    lines, _ = fetch_checkout_lines(checkout)
+    checkout_info = fetch_checkout_info(checkout, lines, manager)
+    assert checkout_info.voucher is None
+    # another request attaches a voucher before this one recalculates (FRES-2888)
+    Checkout.objects.filter(pk=checkout.pk).update(
+        voucher_code=voucher.code,
+        discount_amount=Decimal(20),
+        discount_name="Concurrent",
+    )
+
+    # when
+    recalculate_checkout_discount(manager, checkout_info, lines)
+
+    # then - the stale request must not erase a voucher it never saw
+    checkout.refresh_from_db()
+    assert checkout.voucher_code == voucher.code
+    assert checkout.discount_amount == Decimal(20)
+    assert checkout.discount_name == "Concurrent"
+
+
 def test_checkout_discount_amount_should_be_decimal():
     checkout = Checkout()
     assert isinstance(checkout.discount_amount, Decimal)
