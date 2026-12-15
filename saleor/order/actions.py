@@ -20,6 +20,11 @@ from ..core.utils.events import (
     call_event_including_protected_events,
     webhook_async_event_requires_sync_webhooks_to_trigger,
 )
+from ..discount.models import VoucherCode
+from ..discount.utils.voucher import (
+    get_customer_email_for_voucher_usage,
+    release_voucher_code_usage,
+)
 from ..giftcard import GiftCardLineData
 from ..order.lock_objects import order_lines_qs_select_for_update
 from ..payment import (
@@ -402,6 +407,41 @@ def handle_fully_paid_order(
     )
 
 
+def _voucher_usage_was_counted(order: "Order") -> bool:
+    """Whether placing this order increased its voucher code's usage.
+
+    Checkout always counts it; a draft order counts it only when its channel
+    includes draft orders in voucher usage.
+    """
+    if order.origin == OrderOrigin.CHECKOUT:
+        return True
+    return (
+        order.origin == OrderOrigin.DRAFT
+        and order.channel.include_draft_order_in_voucher_usage
+    )
+
+
+def _release_voucher_usage_of_canceled_order(order: "Order") -> None:
+    """Give a whole-order cancel's voucher use back (FRES-2629 B04).
+
+    Decreases the code's usage count, re-activates a single-use code and removes
+    the once-per-customer record, so the customer can use the coupon again.
+    """
+    if not order.voucher_code or not _voucher_usage_was_counted(order):
+        return
+    code = (
+        VoucherCode.objects.select_for_update()
+        .select_related("voucher")
+        .filter(code=order.voucher_code)
+        .first()
+    )
+    if code is None:
+        return
+    release_voucher_code_usage(
+        code, code.voucher, get_customer_email_for_voucher_usage(order)
+    )
+
+
 def cancel_order(
     order: "Order",
     user: User | None,
@@ -419,6 +459,7 @@ def cancel_order(
         deallocate_stock_for_orders([order.id], manager)
         order.status = OrderStatus.CANCELED
         order.save(update_fields=["status", "updated_at"])
+        _release_voucher_usage_of_canceled_order(order)
         if not webhook_event_map:
             webhook_event_map = get_webhooks_for_multiple_events(
                 WEBHOOK_EVENTS_FOR_ORDER_CANCELED
