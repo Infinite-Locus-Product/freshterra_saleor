@@ -433,7 +433,7 @@ def _release_voucher_usage_of_canceled_order(order: "Order") -> None:
     if not order.voucher_code:
         return
     code = (
-        VoucherCode.objects.select_for_update()
+        VoucherCode.objects.select_for_update(of=("self",))
         .select_related("voucher")
         .filter(code=order.voucher_code)
         .first()
