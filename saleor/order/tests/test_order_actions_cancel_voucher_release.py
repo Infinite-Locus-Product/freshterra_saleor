@@ -98,3 +98,35 @@ def test_cancel_order_without_a_known_voucher_code(order_with_lines, voucher_cod
     _cancel(order_with_lines)
 
     assert order_with_lines.status == OrderStatus.CANCELED
+
+
+def test_cancel_order_twice_releases_the_use_once(order_with_lines, voucher):
+    # C4: ERP's SO on_cancel and DN cancelled webhooks can both reach orderCancel.
+    code = _order_with_used_voucher(order_with_lines, voucher)
+    code.used = 2
+    code.save(update_fields=["used"])
+
+    _cancel(order_with_lines)
+    _cancel(order_with_lines)
+
+    code.refresh_from_db()
+    assert code.used == 1
+
+
+def test_cancel_draft_order_reactivates_single_use_code_even_when_drafts_not_counted(
+    order_with_lines, voucher
+):
+    # C5: draft completion always deactivates a single-use code.
+    order_with_lines.channel.include_draft_order_in_voucher_usage = False
+    order_with_lines.channel.save(
+        update_fields=["include_draft_order_in_voucher_usage"]
+    )
+    code = _order_with_used_voucher(
+        order_with_lines, voucher, origin=OrderOrigin.DRAFT, single_use=True
+    )
+
+    _cancel(order_with_lines)
+
+    code.refresh_from_db()
+    assert code.is_active is True
+    assert code.used == 1

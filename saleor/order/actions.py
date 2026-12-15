@@ -22,6 +22,7 @@ from ..core.utils.events import (
 )
 from ..discount.models import VoucherCode
 from ..discount.utils.voucher import (
+    activate_voucher_code,
     get_customer_email_for_voucher_usage,
     release_voucher_code_usage,
 )
@@ -425,9 +426,11 @@ def _release_voucher_usage_of_canceled_order(order: "Order") -> None:
     """Give a whole-order cancel's voucher use back (FRES-2629 B04).
 
     Decreases the code's usage count, re-activates a single-use code and removes
-    the once-per-customer record, so the customer can use the coupon again.
+    the once-per-customer record, so the customer can use the coupon again. A
+    draft order's single-use code is re-activated even when its usage was not
+    counted, because completing a draft always deactivates it.
     """
-    if not order.voucher_code or not _voucher_usage_was_counted(order):
+    if not order.voucher_code:
         return
     code = (
         VoucherCode.objects.select_for_update()
@@ -437,8 +440,21 @@ def _release_voucher_usage_of_canceled_order(order: "Order") -> None:
     )
     if code is None:
         return
-    release_voucher_code_usage(
-        code, code.voucher, get_customer_email_for_voucher_usage(order)
+    if _voucher_usage_was_counted(order):
+        release_voucher_code_usage(
+            code, code.voucher, get_customer_email_for_voucher_usage(order)
+        )
+    elif order.origin == OrderOrigin.DRAFT and code.voucher.single_use:
+        activate_voucher_code(code)
+
+
+def _lock_status(order: "Order") -> str:
+    """Lock the order row and return its stored status (FRES-2629 B04 review C4)."""
+    return (
+        Order.objects.select_for_update()
+        .filter(pk=order.pk)
+        .values_list("status", flat=True)
+        .get()
     )
 
 
@@ -455,11 +471,15 @@ def cancel_order(
     """
     # transaction ensures proper allocation and event triggering
     with traced_atomic_transaction():
+        # Two cancels of one order can race (ERP's SO and DN webhooks); only the
+        # first one gives the voucher use back.
+        was_canceled = _lock_status(order) == OrderStatus.CANCELED
         events.order_canceled_event(order=order, user=user, app=app)
         deallocate_stock_for_orders([order.id], manager)
         order.status = OrderStatus.CANCELED
         order.save(update_fields=["status", "updated_at"])
-        _release_voucher_usage_of_canceled_order(order)
+        if not was_canceled:
+            _release_voucher_usage_of_canceled_order(order)
         if not webhook_event_map:
             webhook_event_map = get_webhooks_for_multiple_events(
                 WEBHOOK_EVENTS_FOR_ORDER_CANCELED
