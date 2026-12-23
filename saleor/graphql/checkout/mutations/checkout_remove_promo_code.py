@@ -2,14 +2,13 @@ import graphene
 from django.core.exceptions import ValidationError
 from graphql.error import GraphQLError
 
-from ....checkout import models
 from ....checkout.actions import call_checkout_info_event
 from ....checkout.error_codes import CheckoutErrorCode
-from ....checkout.fetch import fetch_checkout_info, fetch_checkout_lines
+from ....checkout.fetch import CheckoutInfo, fetch_checkout_info, fetch_checkout_lines
 from ....checkout.utils import (
     invalidate_checkout,
     remove_promo_code_from_checkout_or_error,
-    remove_voucher_from_checkout,
+    remove_voucher_from_checkout_info,
 )
 from ....webhook.event_types import WebhookEventAsyncType
 from ...core import ResolveInfo
@@ -97,7 +96,7 @@ class CheckoutRemovePromoCode(BaseMutation):
         else:
             object_type, promo_code_pk = cls.clean_promo_code_id(promo_code_id)
             cls.remove_promo_code_by_id_or_error(
-                info, checkout, object_type, promo_code_pk
+                info, checkout_info, object_type, promo_code_pk
             )
         # if this step is reached, it means promo code was removed
         lines, _ = fetch_checkout_lines(checkout)
@@ -152,11 +151,12 @@ class CheckoutRemovePromoCode(BaseMutation):
     def remove_promo_code_by_id_or_error(
         cls,
         info: ResolveInfo,
-        checkout: models.Checkout,
+        checkout_info: CheckoutInfo,
         object_type: str,
         promo_code_pk: int,
     ) -> None:
         """Detach promo code from the checkout based on the id or raise an error."""
+        checkout = checkout_info.checkout
         if object_type == str(Voucher) and checkout.voucher_code is not None:
             node = cls._get_node_by_pk(info, graphene_type=Voucher, pk=promo_code_pk)
             if node is None:
@@ -169,7 +169,7 @@ class CheckoutRemovePromoCode(BaseMutation):
                     }
                 )
             if checkout.voucher_code in node.promo_codes:
-                remove_voucher_from_checkout(checkout)
+                remove_voucher_from_checkout_info(checkout_info)
             else:
                 raise ValidationError(
                     {
